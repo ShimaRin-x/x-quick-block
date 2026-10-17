@@ -8,8 +8,8 @@
 
 不调用任何私有 API、不处理 `csrf` / `bearer token`、不自己发请求。
 
-- 脚本：[x-quick-block.user.js](x-quick-block.user.js)（v1.3.3）
-- 测试：[test/e2e.cjs](test/e2e.cjs)（jsdom 无头端到端，107 项断言）
+- 脚本：[x-quick-block.user.js](x-quick-block.user.js)（v1.3.5）
+- 测试：[test/e2e.cjs](test/e2e.cjs)（jsdom 无头端到端，126 项断言）
 
 ---
 
@@ -232,7 +232,7 @@ Confirm    气泡二次确认，内嵌「克隆 + computed style 内联」的官
            事件监听统一绑定、在事件发生时读当前模式 → 运行中切开关立即生效
 NativeFlow 互斥队列串行化，复放真实点击链：
            caret.click() → 命中 [data-testid="block"] → 点它 → 官方弹窗 → 确认
-           finally 用 caret toggle 收尾（实测 Esc 关不掉该菜单）
+           finally 用 caret toggle 收尾（实测 Esc 关不掉该菜单；MutationObserver 超额时强制 scanAll）
 ```
 
 ### 为什么不能「克隆菜单项当按钮、直接触发它的 click」
@@ -277,11 +277,11 @@ React 17+ 用根容器事件委托，靠节点上的 `__reactFiber$` / `__reactP
 
 ## 10. 回归测试
 
-`test/e2e.cjs` 是一套 jsdom 无头端到端测试（**107 项断言**），用「仿 X DOM + 仿官方菜单/弹窗」跑通全链路：
+`test/e2e.cjs` 是一套 jsdom 无头端到端测试（**126 项断言**），用「仿 X DOM + 仿官方菜单/弹窗」跑通全链路：
 
 ```bash
 npm install            # 首次：装 jsdom
-npm test               # 期望：通过 107 项，失败 0 项
+npm test               # 期望：通过 126 项，失败 0 项
 ```
 
 覆盖：注入与几何、tooltip、防冒泡、二次确认、取消、Esc 反悔、悬挂菜单清理、文案兜底、
@@ -289,7 +289,8 @@ npm test               # 期望：通过 107 项，失败 0 项
 **三种确认方式切换 / 长按短按区分 / 官方弹窗手动模式 / 设置持久化**、
 **按钮样式回归（默认态必须透明+次级灰、红色只能出现在 hover）**、
 **重复安装（篡改猴里装了两份时，旧实例按钮被隐藏、新实例照常工作）**、
-引用推文不注入、调试 API。
+引用推文不注入、**气泡 Enter 跟焦点按钮**、**长按模式键盘不绕过**、
+**嵌套引用双 caret**、**blockTweet 走确认链**、调试 API。
 
 测试环境刻意比真实环境更严格：`Element.prototype.checkVisibility` 固定返回 `false`（复刻真实站点陷阱）、
 Esc **不允许**关闭菜单（复刻实测行为）—— 生产代码若退回旧实现会立刻崩测试。

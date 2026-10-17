@@ -39,6 +39,8 @@ const GLOBALS = new Set([
   'if','for','while','switch','catch','return','typeof','new','delete','void','in','of','do','else','try',
   'finally','throw','case','break','continue','function','class','const','let','var','this','super','import',
   'export','default','await','async','yield','instanceof','static','get','set','extends','require','module',
+  // 油猴 @grant 注入的全局（运行时存在；静态源码里不会声明）
+  'GM_getValue','GM_setValue','GM_registerMenuCommand','GM_unregisterMenuCommand','unsafeWindow',
 ]);
 
 const used = new Map();

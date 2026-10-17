@@ -2,7 +2,7 @@
 // @name         X 快捷屏蔽 · Quick Block for X
 // @name:en      X Quick Block
 // @namespace    https://github.com/ShimaRin-x/x-quick-block
-// @version      1.3.4
+// @version      1.3.5
 // @description  在推文右上角「…」按钮旁注入一个醒目的【屏蔽】按钮；点击后复放 X 官方原生菜单点击链完成屏蔽，不调用任何私有 API、不处理 csrf/bearer token。支持油猴菜单一键切换「需要确认 / 点击即屏蔽」。
 // @description:en Inject a visible Block button next to the tweet caret and drive X's own native menu/confirm flow. Includes a Tampermonkey menu switch for confirm / no-confirm / long-press modes. No private API, no csrf/bearer handling.
 // @author       ShimaRin-x
@@ -35,18 +35,21 @@
  *  │ MutationObserver(childList+subtree) → 脏节点队列(Set) → rAF 批量处理      │
  *  │ · 每帧限额 CONFIG.maxPerFrame，防止长列表滚动时掉帧                        │
  *  │ · process() 以 caret 节点身份 + 推文指纹双校验，识别 X 时间线的「节点复用」  │
- *  │ · 5s 低频安全扫描兜底（选择器 :not([data-xqb-done]) 保证廉价）             │
+ *  │ · safetyScanMs（默认 4s）低频安全扫描兜底；MutationObserver 超额时强制     │
+ *  │   scanAll，避免静默丢变更。选择器 :not([data-xqb-done]) 保证查询廉价       │
  *  └─────────────────────────────────────────────────────────────────────────┘
  *                                  ↓
  *  ┌─ 注入层 Injector ───────────────────────────────────────────────────────┐
  *  │ 在 [data-testid="caret"] 的相邻位置插入 .xqb-btn                          │
+ *  │ · findCaret 遍历 article 内所有 caret，取 closest(tweet)===article 的那个 │
  *  │ · 图标 = 克隆官方菜单项里的 <svg>（首次抓取后缓存，全站复用）                │
  *  │ · pointerdown/mousedown/click 全部 stopPropagation，避免误开详情页        │
  *  └─────────────────────────────────────────────────────────────────────────┘
  *                                  ↓
  *  ┌─ 确认层 Confirm ────────────────────────────────────────────────────────┐
  *  │ 气泡二次确认（或长按触发）。气泡内嵌「克隆 + computed style 内联」的官方    │
- *  │ 菜单行，做到像素级所见即所得；Enter 确认 / Esc 取消 / 滚动即取消            │
+ *  │ 菜单行；Enter 触发【当前聚焦按钮】的 click（焦点在取消则取消），Esc 取消    │
+ *  │ 长按模式下键盘 Enter/Space 只提示、不执行（与短按对齐）                    │
  *  └─────────────────────────────────────────────────────────────────────────┘
  *                                  ↓
  *  ┌─ 执行层 NativeFlow（互斥队列，全局同一时刻只允许一个菜单）────────────────┐
@@ -55,7 +58,7 @@
  *  │ 3. captureNativeVisual(blockItem)  → 克隆官方图标/菜单行（视觉缓存）       │
  *  │ 4. realClick(blockItem) [+指针序列兜底] → 官方确认弹窗                    │
  *  │ 5. realClick([data-testid="confirmationSheetConfirm"]) → 完成             │
- *  │ finally: Esc 关闭残留菜单（多级兜底），保证不留下悬挂 UI                    │
+ *  │ finally: caret toggle 优先关菜单（实测 Esc 无效），再 Esc / 外部 mousedown │
  *  └─────────────────────────────────────────────────────────────────────────┘
  *
  *  ⚠️ 为什么不直接把「克隆出来的节点」当按钮并触发它的 click？
@@ -74,7 +77,7 @@
    * 0. 配置
    * ══════════════════════════════════════════════════════════════════════ */
 
-  const VERSION = '1.3.4';
+  const VERSION = '1.3.5';
   const LOG_PREFIX = '[XQB]';
 
   const CONFIG = {
@@ -1040,15 +1043,24 @@ html.xqb-dark {
       this.position();
 
       const onKey = (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          e.stopPropagation();
-          this.close(true);
-        } else if (e.key === 'Escape') {
+        if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
           this.close(false);
+          return;
         }
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        e.stopPropagation();
+        // Enter 触发【当前聚焦按钮】的 click：焦点在「取消」则取消，在「确认」则确认。
+        // 不再无条件 close(true)，避免 Tab 到取消后再按 Enter 仍被屏蔽。
+        const focusEl = (uiRoot && uiRoot.activeElement) || null;
+        const actBtn = focusEl && focusEl.closest ? focusEl.closest('button[data-act]') : null;
+        if (actBtn && this.el && this.el.contains(actBtn)) {
+          actBtn.click();
+          return;
+        }
+        // 焦点不在气泡按钮上：不擅自确认（比旧实现「永远确认」更安全）
       };
       // 滚动策略：不再直接关掉，而是跟着锚点重新定位；只有锚点滚出视口才关闭。
       // （真实站点上点击后可能紧随伪滚动事件，开头 250ms 直接忽略）
@@ -1282,7 +1294,9 @@ html.xqb-dark {
    */
   function scheduleMenuCleanupAfterDialog(caret) {
     const c = caret;
-    waitFor(() => !getVisibleDialog(), 120000, 400).then(() => {
+    // 手动确认模式下等用户关掉官方弹窗；超时上限 30s（原先 120s 过长，悬挂 Promise 无益）。
+    // 超时后若弹窗仍在则放弃自动收菜单，由用户自行点空白处。
+    waitFor(() => !getVisibleDialog(), 30000, 400).then(() => {
       if (!getVisibleDialog()) closeMenuIfOpen(c);
     });
   }
@@ -1416,11 +1430,24 @@ html.xqb-dark {
   }
 
   function findCaret(article) {
-    const caret = q1(article, 'caret');
-    if (!caret) return null;
-    // 引用推文内部可能也有结构，必须确认 caret 属于当前 article
-    if (caret.closest(SEL.tweet.join(',')) !== article) return null;
-    return caret;
+    if (!article) return null;
+    // 引用推文是嵌套的 article：必须遍历所有 caret，取「属于当前 article」的那个。
+    // 若只用 querySelector 取第一个，内层引用的 caret 若排在外层前面，外层会误判为无 caret。
+    let list;
+    try {
+      list = article.querySelectorAll(SEL.caret.join(','));
+    } catch (_) {
+      return null;
+    }
+    const tweetSel = SEL.tweet.join(',');
+    for (const caret of list) {
+      try {
+        if (caret.closest(tweetSel) === article) return caret;
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    return null;
   }
 
   /* ══════════════════════════════════════════════════════════════════════
@@ -1443,7 +1470,9 @@ html.xqb-dark {
   function buildPreview(handle) {
     if (CONFIG.clonePreviewRow && Visual.previewRow) {
       try {
-        return cloneWithStyles(Visual.previewRow);
+        // previewRow 已在 captureNativeVisual 时做过 cloneWithStyles（样式已内联）。
+        // 这里只用 cloneNode(true)：对脱离文档的节点再跑 getComputedStyle 可能冲掉内联样式。
+        return Visual.previewRow.cloneNode(true);
       } catch (e) {
         log('克隆预览行失败，退化', e);
       }
@@ -1523,6 +1552,21 @@ html.xqb-dark {
       } else if (code === 'ABORTED') {
         Toast.show('已取消', 'info');
         setBusy(btn, false);
+      } else if (code === 'NO_BLOCK_ITEM') {
+        // 广告 / 自己的推文 / 引用推文等：菜单里没有屏蔽项。提示后短期隐藏按钮，减少反复误点。
+        warn('屏蔽失败', err);
+        Toast.show((err && err.message) || XQBError.text(code), 'err');
+        setBusy(btn, false);
+        if (btn && btn.isConnected) {
+          btn.style.visibility = 'hidden';
+          btn.setAttribute('aria-hidden', 'true');
+          setTimeout(() => {
+            if (btn.isConnected) {
+              btn.style.visibility = '';
+              btn.removeAttribute('aria-hidden');
+            }
+          }, 8000);
+        }
       } else {
         warn('屏蔽失败', err);
         Toast.show((err && err.message) || '屏蔽失败', 'err');
@@ -1645,11 +1689,19 @@ html.xqb-dark {
       handleButtonClick(article, btn, e);
     });
 
-    // 键盘用户没有长按 → Enter/Space 直接走流程（气泡确认仍会拦一道）
+    // 键盘：与指针短按对齐。长按模式下没有「长按键」，Enter/Space 只提示不执行；
+    // 气泡 / 直接屏蔽模式才走 handleButtonClick（气泡模式仍会二次确认）。
     btn.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' && e.key !== ' ') return;
       e.preventDefault();
       e.stopPropagation();
+      if (CONFIG.confirmMode === 'longpress') {
+        Toast.show(
+          '长按 ' + CONFIG.longPressMs / 1000 + 's 屏蔽' + (handle ? ' @' + handle : ''),
+          'info'
+        );
+        return;
+      }
       handleButtonClick(article, btn, null);
     });
 
@@ -1765,6 +1817,7 @@ html.xqb-dark {
   /* ---- MutationObserver ---- */
   const observer = new MutationObserver((records) => {
     const cap = CONFIG.maxRecordsPerTick;
+    const overflow = records.length > cap;
     const n = Math.min(records.length, cap);
     for (let i = 0; i < n; i++) {
       const m = records[i];
@@ -1788,6 +1841,11 @@ html.xqb-dark {
         const host = el && el.closest ? el.closest(SEL.tweet.join(',')) : null;
         if (host) enqueue(host);
       }
+    }
+    // 超额时勿静默丢变更：强制全量扫描兜底（比漏注入按钮更可接受）
+    if (overflow) {
+      log('MutationObserver 超额 (' + records.length + '>' + cap + ')，强制 scanAll');
+      scanAll();
     }
   });
 
@@ -1958,19 +2016,22 @@ html.xqb-dark {
     toast: (m, t) => Toast.show(m, t),
     rescan: () => scanAll(),
 
-    /** 手动屏蔽指定推文节点（或页面第一条） */
+    /**
+     * 手动屏蔽指定推文节点（或页面第一条）。
+     * 始终走注入按钮的 click → 尊重当前 confirmMode（气泡/长按/直接），
+     * **绝不**绕过确认直接调 nativeBlockFlow（避免页面 XSS / 控制台误触零确认屏蔽）。
+     */
     blockTweet(articleEl) {
       const art = articleEl || document.querySelector(SEL.tweet.join(','));
       if (!art) return Promise.reject(new Error('未找到推文节点'));
-      const btn = ownButton(art);
-      if (btn) {
-        btn.click();
-        return Promise.resolve('已触发按钮点击');
+      let btn = ownButton(art);
+      if (!btn) {
+        process(art); // 尝试补注入
+        btn = ownButton(art);
       }
-      return withMenuLock(() => nativeBlockFlow(art)).then((r) => {
-        Toast.show('已屏蔽', 'ok');
-        return r;
-      });
+      if (!btn) return Promise.reject(new Error('该推文无法注入屏蔽按钮（可能无「更多」菜单）'));
+      btn.click();
+      return Promise.resolve('已触发按钮点击（遵循当前确认方式）');
     },
 
     /**
@@ -2266,34 +2327,35 @@ html.xqb-dark {
     registerMenu(); // 油猴菜单开关（无 GM 权限时自动跳过）
 
     // 暴露调试 API。
-    // 注意：声明了 @grant 之后脚本运行在隔离世界，window 不再等于页面 window，
-    // 因此优先挂到 unsafeWindow（TM 提供的页面 window），否则退回当前 window。
-    let pageWin = window;
-    try {
-      if (typeof unsafeWindow !== 'undefined' && unsafeWindow) pageWin = unsafeWindow;
-    } catch (_) {
-      /* MV3 下可能取不到，退回隔离世界的 window */
-    }
-    try {
-      Object.defineProperty(pageWin, '__XQB__', {
-        value: api,
-        writable: true,
-        configurable: true,
-        enumerable: false,
-      });
-    } catch (_) {
+    // 安全默认：
+    // 1) 隔离世界 window 始终挂完整 api（油猴 DevTools「脚本上下文」用）。
+    // 2) 页面 unsafeWindow 只挂同一套 api，但 blockTweet 已改为必须走按钮确认链，
+    //    不再提供「绕过确认直接 nativeBlockFlow」的后门。
+    // 3) 无 unsafeWindow 时（如 jsdom / @grant none）只挂当前 window。
+    const mountApi = (target, label) => {
+      if (!target) return;
       try {
-        pageWin.__XQB__ = api;
-      } catch (e2) {
-        warn('无法挂载 __XQB__（页面 window 不可写）', e2);
-      }
-    }
-    if (pageWin !== window) {
-      try {
-        window.__XQB__ = api; // 隔离世界也留一份，便于 DevTools 切换上下文
+        Object.defineProperty(target, '__XQB__', {
+          value: api,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
       } catch (_) {
-        /* ignore */
+        try {
+          target.__XQB__ = api;
+        } catch (e2) {
+          warn('无法挂载 __XQB__ 到 ' + label, e2);
+        }
       }
+    };
+    mountApi(window, 'sandbox');
+    try {
+      if (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow !== window) {
+        mountApi(unsafeWindow, 'page');
+      }
+    } catch (_) {
+      /* MV3 下可能取不到 unsafeWindow */
     }
 
     log(

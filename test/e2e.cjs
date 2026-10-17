@@ -460,6 +460,7 @@ async function scenarioNoBlockItem() {
   const toasts = document.querySelector('#xqb-ui-host').shadowRoot.querySelectorAll('.toast');
   check('提示「没有屏蔽项」', Array.from(toasts).some((t) => /屏蔽」项/.test(t.textContent)), Array.from(toasts).map((t) => t.textContent).join(' | '));
   check('按钮恢复可点（未卡在 busy）', btn.dataset.busy !== '1');
+  check('无屏蔽项后短期隐藏按钮', btn.style.visibility === 'hidden', btn.style.visibility);
 }
 
 async function scenarioReplyThread() {
@@ -667,6 +668,162 @@ async function scenarioDuplicateInstall() {
   check('屏蔽正常完成', state.blocked.includes('tester'), JSON.stringify(state.blocked));
 }
 
+
+async function scenarioPopoverEnterFocus() {
+  console.log('\n[17] 气泡 Enter：焦点在取消则取消，焦点在确认才屏蔽');
+  const { window, document } = boot();
+  const state = { blocked: [], menuOpens: 0, dialogs: 0, itemClicks: [], currentArticle: null, blockTestId: true };
+  installFakeX(window, state);
+  const art = makeTweet(window, 'tester', 'ent1');
+  window.eval(code);
+  await sleep(150);
+  window.__XQB__.config.nativeConfirmDelayMs = 20;
+
+  const btn = art.querySelector('.xqb-btn');
+  btn.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  await sleep(40);
+  const host = document.querySelector('#xqb-ui-host');
+  const sr = host.shadowRoot;
+  const pop = sr.querySelector('.pop');
+  const cancel = pop.querySelector('button[data-act="cancel"]');
+  const ok = pop.querySelector('button[data-act="ok"]');
+
+  // 焦点在取消 → Enter 应取消
+  cancel.focus();
+  await sleep(10);
+  check('取消钮已获得焦点', sr.activeElement === cancel, String(sr.activeElement && sr.activeElement.dataset.act));
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await sleep(200);
+  check('焦点在取消时 Enter 不屏蔽', state.blocked.length === 0);
+  check('焦点在取消时 Enter 不打开官方菜单', state.menuOpens === 0, 'menuOpens=' + state.menuOpens);
+  check('焦点在取消时 Enter 关掉气泡', !sr.querySelector('.pop'));
+
+  // 再开一次，焦点在确认 → Enter 应屏蔽
+  btn.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  await sleep(40);
+  const pop2 = sr.querySelector('.pop');
+  const ok2 = pop2.querySelector('button[data-act="ok"]');
+  ok2.focus();
+  await sleep(10);
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await sleep(600);
+  check('焦点在确认时 Enter 完成屏蔽', state.blocked.includes('tester'), JSON.stringify(state.blocked));
+}
+
+async function scenarioLongPressKeyboard() {
+  console.log('\n[18] 长按模式：键盘 Enter/Space 只提示、不屏蔽（与短按对齐）');
+  const { window, document } = boot();
+  const state = { blocked: [], menuOpens: 0, dialogs: 0, itemClicks: [], currentArticle: null, blockTestId: true };
+  installFakeX(window, state);
+  const art = makeTweet(window, 'tester', 'kb1');
+  window.eval(code);
+  await sleep(150);
+  window.__XQB__.setMode('longpress');
+  window.__XQB__.config.longPressMs = 80;
+  window.__XQB__.config.nativeConfirmDelayMs = 20;
+
+  const btn = art.querySelector('.xqb-btn');
+  btn.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await sleep(250);
+  check('长按下 Enter 不屏蔽', state.blocked.length === 0);
+  check('长按下 Enter 不打开官方菜单', state.menuOpens === 0);
+  const sr = document.querySelector('#xqb-ui-host').shadowRoot;
+  check('长按下 Enter 给出长按提示', Array.from(sr.querySelectorAll('.toast')).some((t) => /长按/.test(t.textContent)));
+
+  btn.dispatchEvent(new window.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  await sleep(200);
+  check('长按下 Space 仍不屏蔽', state.blocked.length === 0);
+}
+
+async function scenarioNestedCaret() {
+  console.log('\n[19] 嵌套引用推文：内层 caret 在 DOM 中先出现时，外层仍应注入按钮');
+  const { window, document } = boot();
+  const state = { blocked: [], menuOpens: 0, dialogs: 0, itemClicks: [], currentArticle: null, blockTestId: true };
+  installFakeX(window, state);
+
+  // 外层 article：先塞一个带 caret 的内层引用 article，再放外层自己的 caret
+  const outer = document.createElement('article');
+  outer.setAttribute('data-testid', 'tweet');
+  const un = document.createElement('div');
+  un.setAttribute('data-testid', 'User-Name');
+  const a = document.createElement('a');
+  a.setAttribute('href', '/outer_user');
+  a.textContent = '@outer_user';
+  un.appendChild(a);
+  const link = document.createElement('a');
+  link.setAttribute('href', '/outer_user/status/nest1');
+  const time = document.createElement('time');
+  time.textContent = '1h';
+  link.appendChild(time);
+
+  const nested = document.createElement('article');
+  nested.setAttribute('data-testid', 'tweet');
+  const nun = document.createElement('div');
+  nun.setAttribute('data-testid', 'User-Name');
+  const na = document.createElement('a');
+  na.setAttribute('href', '/quoted_user');
+  na.textContent = '@quoted_user';
+  nun.appendChild(na);
+  const nbar = document.createElement('div');
+  const ncaret = document.createElement('div');
+  ncaret.setAttribute('data-testid', 'caret');
+  ncaret.setAttribute('role', 'button');
+  ncaret.textContent = '···';
+  nbar.appendChild(ncaret);
+  nested.appendChild(nun);
+  nested.appendChild(nbar);
+
+  const bar = document.createElement('div');
+  const caret = document.createElement('div');
+  caret.setAttribute('data-testid', 'caret');
+  caret.setAttribute('role', 'button');
+  caret.textContent = '···';
+  bar.appendChild(caret);
+
+  outer.appendChild(un);
+  outer.appendChild(link);
+  outer.appendChild(nested); // 内层 caret 先出现在树中
+  outer.appendChild(bar); // 外层 caret 在后
+  document.getElementById('react-root').appendChild(outer);
+
+  window.eval(code);
+  await sleep(200);
+
+  const outerBtn = outer.querySelector(':scope > div .xqb-btn, :scope > .xqb-btn');
+  // 外层按钮应紧跟外层 caret（bar 里的），不是内层的
+  const outerMine = Array.from(outer.querySelectorAll('.xqb-btn.xqb-mine')).filter(
+    (b) => b.closest('article[data-testid="tweet"]') === outer
+  );
+  const nestedMine = Array.from(nested.querySelectorAll('.xqb-btn.xqb-mine'));
+  check('外层推文注入了本实例按钮', outerMine.length === 1, 'outer=' + outerMine.length);
+  check('内层引用也有自己的按钮', nestedMine.length === 1, 'nested=' + nestedMine.length);
+  check('外层按钮紧跟外层 caret', outerMine[0] && outerMine[0].previousElementSibling === caret);
+  check('外层 tooltip 指向外层作者', outerMine[0] && outerMine[0].title === '屏蔽 @outer_user', outerMine[0] && outerMine[0].title);
+}
+
+async function scenarioBlockTweetRespectsConfirm() {
+  console.log('\n[20] blockTweet 必须走按钮确认链，不可绕过气泡直接屏蔽');
+  const { window, document } = boot();
+  const state = { blocked: [], menuOpens: 0, dialogs: 0, itemClicks: [], currentArticle: null, blockTestId: true };
+  installFakeX(window, state);
+  const art = makeTweet(window, 'tester', 'api1');
+  window.eval(code);
+  await sleep(150);
+  window.__XQB__.config.nativeConfirmDelayMs = 20;
+
+  const msg = await window.__XQB__.blockTweet(art);
+  await sleep(40);
+  check('blockTweet 返回已触发按钮', /触发按钮/.test(String(msg)), String(msg));
+  const pop = document.querySelector('#xqb-ui-host').shadowRoot.querySelector('.pop');
+  check('blockTweet 弹出了二次确认气泡', !!pop);
+  check('blockTweet 尚未真正屏蔽', state.blocked.length === 0);
+  check('blockTweet 尚未打开官方菜单', state.menuOpens === 0);
+
+  pop.querySelector('button[data-act="ok"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  await sleep(600);
+  check('确认后才完成屏蔽', state.blocked.includes('tester'), JSON.stringify(state.blocked));
+}
+
 async function scenarioNoCaret() {
   console.log('\n[11] 引用推文/无 caret：不应注入按钮，也不应报错');
   const { window, document } = boot();
@@ -697,6 +854,10 @@ async function scenarioNoCaret() {
   await scenarioStoredMode();
   await scenarioDuplicateInstall();
   await scenarioNoCaret();
+  await scenarioPopoverEnterFocus();
+  await scenarioLongPressKeyboard();
+  await scenarioNestedCaret();
+  await scenarioBlockTweetRespectsConfirm();
   console.log('\n========================================');
   console.log('  通过 ' + passes + ' 项，失败 ' + failures + ' 项');
   console.log('========================================');
