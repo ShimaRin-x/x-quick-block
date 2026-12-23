@@ -2,7 +2,7 @@
 // @name         X 快捷屏蔽 · Quick Block for X
 // @name:en      X Quick Block
 // @namespace    https://github.com/ShimaRin-x/x-quick-block
-// @version      1.3.5
+// @version      1.3.6
 // @description  在推文右上角「…」按钮旁注入一个醒目的【屏蔽】按钮；点击后复放 X 官方原生菜单点击链完成屏蔽，不调用任何私有 API、不处理 csrf/bearer token。支持油猴菜单一键切换「需要确认 / 点击即屏蔽」。
 // @description:en Inject a visible Block button next to the tweet caret and drive X's own native menu/confirm flow. Includes a Tampermonkey menu switch for confirm / no-confirm / long-press modes. No private API, no csrf/bearer handling.
 // @author       ShimaRin-x
@@ -77,7 +77,7 @@
    * 0. 配置
    * ══════════════════════════════════════════════════════════════════════ */
 
-  const VERSION = '1.3.5';
+  const VERSION = '1.3.6';
   const LOG_PREFIX = '[XQB]';
 
   const CONFIG = {
@@ -156,24 +156,26 @@
    * ══════════════════════════════════════════════════════════════════════ */
 
   const SEL = {
-    /** 推文根节点 */
-    tweet: ['article[data-testid="tweet"]'],
-    /** 「…」更多按钮 */
-    caret: ['[data-testid="caret"]'],
+    /** 推文根节点（兼容旧版 data-testid="tweet" 与新版 XDS 纯 <article>） */
+    tweet: ['article[data-testid="tweet"]', 'article'],
+    /** 「…」更多按钮（旧版 data-testid="caret"；新版 XDS 在 findCaret 内二次校验图标/文案） */
+    caret: ['[data-testid="caret"]', 'button[data-slot="xds-menu-trigger"]'],
     /** 下拉菜单容器候选 */
-    menu: ['[role="menu"]', '[data-testid="Dropdown"]'],
+    menu: ['[role="menu"]', '[data-testid="Dropdown"]', '[data-slot="xds-menu-content"]'],
     /** 菜单项 */
     menuItem: ['[role="menuitem"]', '[role="menuitemcheckbox"]', '[role="menuitemradio"]'],
     /** 屏蔽项 */
     blockItem: ['[data-testid="block"]'],
     /** 取消屏蔽项（存在即说明已屏蔽） */
     unblockItem: ['[data-testid="unblock"]'],
+    /** 新版 XDS 屏蔽菜单项图标 */
+    blockIcon: ['svg[data-icon="icon-block"]'],
     /** 官方确认弹窗的确认按钮 */
     confirmBtn: ['[data-testid="confirmationSheetConfirm"]'],
     /** 官方确认弹窗的取消按钮 */
     cancelBtn: ['[data-testid="confirmationSheetCancel"]'],
     /** 官方弹窗容器 */
-    dialog: ['[data-testid="confirmationSheetDialog"]', '[role="dialog"]'],
+    dialog: ['[data-testid="confirmationSheetDialog"]', '[data-slot="xds-modal-surface"]', '[role="alertdialog"]', '[role="dialog"]'],
     /** 用户名区块 */
     userName: ['[data-testid="User-Name"]'],
     /** 浮层挂载点 */
@@ -391,7 +393,11 @@
       const isPrev = m === prevMenu;
       if (isPrev) score -= 30; // 旧菜单强烈降权（但不硬排除：X 可能复用同一节点）
 
-      const hasBlock = !!(m.querySelector(SEL.blockItem.join(',')) || m.querySelector(SEL.unblockItem.join(',')));
+      const hasBlock = !!(
+        m.querySelector(SEL.blockItem.join(',')) ||
+        m.querySelector(SEL.unblockItem.join(',')) ||
+        m.querySelector(SEL.blockIcon.join(','))
+      );
       const items = m.querySelectorAll(SEL.menuItem.join(','));
       if (hasBlock) score += 60;
       if (items.length) score += 8;
@@ -458,12 +464,17 @@
     const unblockById = hitTestId('unblockItem');
     if (unblockById) return { kind: 'unblock', el: unblockById, via: 'testid:unblock' };
 
-    // 文案匹配：先判定否定式，避免把「取消屏蔽」当成「屏蔽」
+    // 文案匹配：先判定否定式，避免把「取消屏蔽」当成「屏蔽」（即使复用了 icon-block）
     for (const el of items) {
       const t = normText(el);
       if (!t) continue;
       if (CONFIG.i18n.unblockRe.test(t)) return { kind: 'unblock', el, via: 'text:unblock' };
     }
+
+    // 新版 XDS：无 data-testid="block"，但屏蔽菜单项带有跨语言的 svg[data-icon="icon-block"]
+    const blockByIcon = hitTestId('blockIcon');
+    if (blockByIcon) return { kind: 'block', el: blockByIcon, via: 'icon:block' };
+
     for (const el of items) {
       const t = normText(el);
       if (!t) continue;
@@ -486,10 +497,12 @@
     for (let i = list.length - 1; i >= 0; i--) {
       if (isVisible(list[i])) return list[i];
     }
-    // 兜底：testid 改版时，在可见弹窗里按文案找（排除「取消屏蔽」等否定式）
+    // 兜底：testid 改版时，在可见弹窗里优先按文案找（排除「取消屏蔽」等否定式），
+    // 再兜底新版 XDS 的破坏性操作按钮（bg-btn-destructive）
     const dlg = getVisibleDialog();
     if (!dlg) return null;
     const btns = dlg.querySelectorAll('button,[role="button"]');
+    let destructiveFallback = null;
     for (let i = btns.length - 1; i >= 0; i--) {
       const el = btns[i];
       if (!isVisible(el)) continue;
@@ -497,8 +510,11 @@
       if (!t || t.length > 24) continue;
       if (CONFIG.i18n.unblockRe.test(t)) continue;
       if (CONFIG.i18n.blockRe.test(t)) return el;
+      if (!destructiveFallback && el.classList && el.classList.contains('bg-btn-destructive')) {
+        destructiveFallback = el;
+      }
     }
-    return null;
+    return destructiveFallback;
   }
 
   function getCancelButton() {
@@ -724,16 +740,17 @@ html.xqb-dark {
   color: var(--xqb-danger);
 }
 .xqb-btn:focus-visible { outline: 2px solid var(--xqb-danger); outline-offset: 1px; }
+.xqb-btn[data-compact-margin="1"] { margin-top: -4px; margin-bottom: -4px; }
 .xqb-btn .xqb-ic-slot { display: flex; align-items: center; justify-content: center; flex: 0 0 auto; }
 .xqb-btn .xqb-ic,
 .xqb-btn .xqb-ic-slot svg {
   display: block;
-  width: calc(var(--xqb-h, 20px) - 6px);
-  height: calc(var(--xqb-h, 20px) - 6px);
+  width: clamp(13px, calc(var(--xqb-h, 20px) - 6px), 16px);
+  height: clamp(13px, calc(var(--xqb-h, 20px) - 6px), 16px);
   fill: currentColor;
 }
 .xqb-btn .xqb-tx {
-  font-size: calc(var(--xqb-h, 20px) - 8px);
+  font-size: clamp(11px, calc(var(--xqb-h, 20px) - 8px), 12px);
   font-weight: 700;
   line-height: 1;
   white-space: nowrap;
@@ -1210,18 +1227,22 @@ html.xqb-dark {
       if (await waitFor(isClosed, 400, 30)) return true;
     }
 
-    // ② Esc：无法关闭本菜单，但能关掉其它浮层，保留作为兜底
+    // ② Esc：无法关闭旧版菜单，但能关掉新版 Base UI / 其它浮层，保留作为兜底
     const menu = lastVisibleMenu();
     const active = document.activeElement;
     if (active && active !== document.body && active !== document.documentElement) pressEscape(active);
     if (menu) pressEscape(menu);
     pressEscape(document.body);
     pressEscape(document);
-    if (await waitFor(isClosed, 300, 30)) return true;
+    pressEscape(window);
+    if (await waitFor(isClosed, 350, 30)) return true;
 
-    // ③ 外部 mousedown（X 的浮层常规关闭路径）
+    // ③ 外部 pointerdown / mousedown（X / Base UI 浮层常规关闭路径）
     try {
       const init = { bubbles: true, cancelable: true, composed: true, view: window, button: 0 };
+      if (typeof window.PointerEvent === 'function') {
+        document.body.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, init, { pointerId: 1, pointerType: 'mouse', isPrimary: true })));
+      }
       document.dispatchEvent(new MouseEvent('mousedown', init));
       document.body.dispatchEvent(new MouseEvent('mousedown', init));
     } catch (_) {
@@ -1419,6 +1440,24 @@ html.xqb-dark {
     } catch (_) {
       /* ignore */
     }
+    // 新版 XDS 去掉了 <time>，改从推文自身的 /<user>/status/<id> 链接提取稳定指纹
+    if (!id) {
+      try {
+        const tweetSel = SEL.tweet.join(',');
+        const links = article.querySelectorAll('a[href*="/status/"]');
+        for (const a of links) {
+          if (a.closest(tweetSel) !== article) continue;
+          const href = a.getAttribute('href') || '';
+          const m = href.match(/\/[^/]+\/status\/\d+/i);
+          if (m) {
+            id = m[0];
+            break;
+          }
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
     let name = '';
     try {
       const box = q1(article, 'userName');
@@ -1426,26 +1465,51 @@ html.xqb-dark {
     } catch (_) {
       /* ignore */
     }
+    if (!name) name = getHandle(article);
     return (id + '|' + name).slice(0, 200);
+  }
+
+  /** 判断是否为新版 XDS 推文右上角「更多（…）」触发按钮（排除转帖/分享/排序等其它菜单触发器） */
+  function isXdsMoreTrigger(el) {
+    if (!el || el.getAttribute('data-engagement-action')) return false;
+    const use = el.querySelector('use');
+    if (use) {
+      const href = use.getAttribute('href') || use.getAttribute('xlink:href') || '';
+      if (href === '#icon-more-dots-hor' || href.indexOf('more-dots') !== -1) return true;
+    }
+    if (el.querySelector('svg[data-icon="icon-more-dots-hor"], svg[data-icon*="more-dots"]')) return true;
+    const label = (el.getAttribute('aria-label') || '').trim();
+    if (/^(?:更多|More|もっと見る|더\s*보기|Más|Plus|Mehr|Altro|Mais|Meer|Ещё|Еще|المزيد|Daha\s*fazla|Thêm|Więcej)$/i.test(label)) {
+      return true;
+    }
+    return false;
   }
 
   function findCaret(article) {
     if (!article) return null;
     // 引用推文是嵌套的 article：必须遍历所有 caret，取「属于当前 article」的那个。
     // 若只用 querySelector 取第一个，内层引用的 caret 若排在外层前面，外层会误判为无 caret。
-    let list;
-    try {
-      list = article.querySelectorAll(SEL.caret.join(','));
-    } catch (_) {
-      return null;
-    }
     const tweetSel = SEL.tweet.join(',');
-    for (const caret of list) {
-      try {
+
+    // ① 优先匹配旧版 [data-testid="caret"]
+    try {
+      const legacy = article.querySelectorAll('[data-testid="caret"]');
+      for (const caret of legacy) {
         if (caret.closest(tweetSel) === article) return caret;
-      } catch (_) {
-        /* ignore */
       }
+    } catch (_) {
+      /* ignore */
+    }
+
+    // ② 新版 XDS：button[data-slot="xds-menu-trigger"] 且图标为 #icon-more-dots-hor（或「更多」文案）
+    try {
+      const triggers = article.querySelectorAll('button[data-slot="xds-menu-trigger"]');
+      for (const caret of triggers) {
+        if (caret.closest(tweetSel) !== article) continue;
+        if (isXdsMoreTrigger(caret)) return caret;
+      }
+    } catch (_) {
+      /* ignore */
     }
     return null;
   }
@@ -1605,14 +1669,24 @@ html.xqb-dark {
     btn.dataset.handle = handle;
     btn.title = '屏蔽' + (handle ? ' @' + handle : '');
 
-    /* 关键：高度对齐 caret 实测值（真实 X 为 20px）。
-       若硬编码 34px，实测会把 caret 由 19×20 拉伸为 19×34，破坏其原生 hover 圆圈。 */
+    /* 关键：高度对齐 caret 实测值（旧版 X 为 20px；新版 XDS 为 32px 且带 -my-2）。
+       旧版若硬编码 34px 会把 caret 拉伸；新版若不封顶到 24px 且不补偿负外边距，会把 16px 顶栏撑高。 */
     let h = 20;
+    const isXdsCaret = caret.getAttribute('data-slot') === 'xds-menu-trigger';
     if (CONFIG.matchCaretHeight) {
       const measured = Math.round(caret.getBoundingClientRect().height);
-      if (measured >= 14 && measured <= 48) h = measured;
+      if (measured >= 14 && measured <= 48) {
+        h = isXdsCaret ? Math.min(measured, 24) : measured;
+      }
     }
     btn.style.setProperty('--xqb-h', h + 'px');
+    try {
+      if (isXdsCaret && parseFloat(getComputedStyle(caret).marginTop) < 0) {
+        btn.dataset.compactMargin = '1';
+      }
+    } catch (_) {
+      /* ignore */
+    }
 
     // 外观模式：'pill' 红胶囊（醒目）/ 'icon' 仅图标（最原生）
     btn.dataset.style = CONFIG.buttonStyle === 'icon' ? 'icon' : 'pill';
@@ -1867,8 +1941,8 @@ html.xqb-dark {
       lastHref = location.href;
       onRouteChange();
     }
-    // :not 过滤掉已屏蔽的推文，保持查询廉价
-    const list = document.querySelectorAll(SEL.tweet.join(',') + ':not([data-xqb-done])');
+    // :not 过滤掉已屏蔽的推文，保持查询廉价（每个候选选择器都要带上 :not）
+    const list = document.querySelectorAll(SEL.tweet.map((s) => s + ':not([data-xqb-done])').join(','));
     for (const a of list) {
       const s = stateMap.get(a);
       const live = s && s.btn && s.btn.isConnected;

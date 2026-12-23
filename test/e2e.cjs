@@ -836,6 +836,124 @@ async function scenarioNoCaret() {
   check('无 caret 时不注入', !art.querySelector('.xqb-btn'));
 }
 
+async function scenarioNewXdsDom() {
+  console.log('\n[21] 新版 XDS DOM（无 data-testid / 无 #layers / 无 <time>）：注入 + 高度限制 + 完整屏蔽链');
+  const vc = new VirtualConsole();
+  const dom = new JSDOM(
+    '<!doctype html><html><body><div data-app-frame=""></div></body></html>',
+    { url: 'https://x.com/home', pretendToBeVisual: true, runScripts: 'outside-only', virtualConsole: vc }
+  );
+  const { window } = dom;
+  const { document } = window;
+  window.Element.prototype.checkVisibility = () => false;
+  window.Element.prototype.getBoundingClientRect = function () {
+    const isXdsTrigger = this.getAttribute && this.getAttribute('data-slot') === 'xds-menu-trigger';
+    const h = isXdsTrigger ? 32 : 40;
+    return { x: 100, y: 100, left: 100, top: 100, right: 140, bottom: 100 + h, width: 32, height: h };
+  };
+
+  const frame = document.querySelector('[data-app-frame]');
+  const art = document.createElement('article');
+  art.className = 'flex flex-col gap-1';
+  art.setAttribute('role', 'none');
+
+  const userLink = document.createElement('a');
+  userLink.setAttribute('href', '/xds_user');
+  userLink.textContent = '@xds_user';
+  const statusLink = document.createElement('a');
+  statusLink.setAttribute('href', '/xds_user/status/999888777/photo/1');
+  statusLink.textContent = '1h';
+
+  const headerActions = document.createElement('div');
+  const caret = document.createElement('button');
+  caret.setAttribute('type', 'button');
+  caret.setAttribute('data-slot', 'xds-menu-trigger');
+  caret.setAttribute('aria-haspopup', 'menu');
+  caret.setAttribute('aria-expanded', 'false');
+  caret.setAttribute('aria-label', 'More');
+  caret.style.marginTop = '-8px';
+  caret.innerHTML = '<svg viewBox="0 0 24 24"><use href="#icon-more-dots-hor"></use></svg>';
+  headerActions.appendChild(caret);
+
+  // 干扰项：同一推文里的其它 xds-menu-trigger（分享 / 转帖）
+  const shareBtn = document.createElement('button');
+  shareBtn.setAttribute('type', 'button');
+  shareBtn.setAttribute('data-slot', 'xds-menu-trigger');
+  shareBtn.setAttribute('data-engagement-action', 'share');
+  shareBtn.setAttribute('aria-label', 'Share');
+
+  art.appendChild(userLink);
+  art.appendChild(statusLink);
+  art.appendChild(headerActions);
+  art.appendChild(shareBtn);
+  frame.appendChild(art);
+
+  const blocked = [];
+  caret.addEventListener('click', () => {
+    const existing = document.querySelector('[role="menu"]');
+    if (existing) {
+      existing.remove();
+      caret.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    caret.setAttribute('aria-expanded', 'true');
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-slot', 'xds-menu-content');
+    const blockItem = document.createElement('div');
+    blockItem.setAttribute('role', 'menuitem');
+    blockItem.setAttribute('data-slot', 'xds-menu-item');
+    blockItem.innerHTML = '<svg data-icon="icon-block" viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg><span>Block @xds_user</span>';
+    blockItem.addEventListener('click', () => {
+      menu.remove();
+      caret.setAttribute('aria-expanded', 'false');
+      const dlg = document.createElement('div');
+      dlg.setAttribute('role', 'dialog');
+      dlg.setAttribute('data-slot', 'xds-modal-surface');
+      const cancel = document.createElement('button');
+      cancel.setAttribute('data-slot', 'xds-button');
+      cancel.className = 'bg-btn-secondary';
+      cancel.textContent = 'Cancel';
+      const ok = document.createElement('button');
+      ok.setAttribute('data-slot', 'xds-button');
+      ok.className = 'bg-btn-destructive';
+      ok.textContent = 'Block';
+      ok.addEventListener('click', () => {
+        blocked.push('xds_user');
+        dlg.remove();
+      });
+      dlg.appendChild(cancel);
+      dlg.appendChild(ok);
+      document.body.appendChild(dlg);
+    });
+    menu.appendChild(blockItem);
+    document.body.appendChild(menu);
+  });
+
+  window.eval(code);
+  await sleep(200);
+  window.__XQB__.config.nativeConfirmDelayMs = 20;
+
+  const btn = art.querySelector('.xqb-btn.xqb-mine');
+  check('新版 XDS 推文成功注入按钮', !!btn);
+  check('按钮紧邻 caret 而非分享按钮', btn && btn.previousElementSibling === caret);
+  check('新版 XDS 按钮高度封顶 24px', btn && btn.style.getPropertyValue('--xqb-h') === '24px', btn && btn.style.getPropertyValue('--xqb-h'));
+  check('新版 XDS 按钮启用负外边距补偿', btn && btn.dataset.compactMargin === '1');
+  check('新版 XDS 提取到作者 handle', btn && btn.dataset.handle === 'xds_user', btn && btn.dataset.handle);
+
+  const st = window.__XQB__.selftest();
+  check('新版 XDS selftest 无问题', st.problems === 0 && st.injected === 1, JSON.stringify(st));
+
+  btn.click();
+  await sleep(60);
+  const pop = document.querySelector('#xqb-ui-host').shadowRoot.querySelector('.pop');
+  check('新版 XDS 点击弹出确认气泡', !!pop);
+  pop.querySelector('button[data-act="ok"]').click();
+  await sleep(600);
+  check('新版 XDS 完整走通屏蔽链', blocked.includes('xds_user'), JSON.stringify(blocked));
+  check('新版 XDS 屏蔽后写入有效指纹', art.getAttribute('data-xqb-done') === '/xds_user/status/999888777|xds_user', art.getAttribute('data-xqb-done'));
+}
+
 (async () => {
   console.log('目标脚本：' + SCRIPT_PATH);
   await scenarioMain();
@@ -858,6 +976,7 @@ async function scenarioNoCaret() {
   await scenarioLongPressKeyboard();
   await scenarioNestedCaret();
   await scenarioBlockTweetRespectsConfirm();
+  await scenarioNewXdsDom();
   console.log('\n========================================');
   console.log('  通过 ' + passes + ' 项，失败 ' + failures + ' 项');
   console.log('========================================');
